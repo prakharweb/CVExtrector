@@ -44,7 +44,10 @@ EMAIL_RE = re.compile(
 )
 
 NAME_LABEL_RE = re.compile(
-    r"^\s*(?:candidate\s+name|full\s+name|name)\s*(?:[:\-–—])?\s*(.*)$", re.I
+    # "Full Name :", "Candidate Name -", "Name of Candidate" may stand alone on a line (value follows below);
+    # a bare "Name" needs ":" / "-" - otherwise the table header "Name of the College" would match.
+    r"^\s*(?:(?:candidate(?:['’]s)?\s+name|applicant(?:['’]s)?\s+name|full\s+name|"
+    r"name\s+of\s+(?:the\s+)?(?:candidate|applicant))\s*(?:[:\-–—]|$)|name\s*[:\-–—])\s*(.*)$", re.I
 )
 PHONE_LABEL_RE = re.compile(
     r"^\s*(?:mobile|phone|telephone|contact|contact\s+no|contact\s+number|"
@@ -128,6 +131,15 @@ RELATION_INLINE_RE = re.compile(
     r"(?-i:[A-Z][A-Za-z.'’-]+(?:\s+[A-Z][A-Za-z.'’-]+){0,3})"       # Capitalised words only
 )
 _ANY_LABEL_RE = re.compile(r"^\s*[A-Za-z][A-Za-z ./'’()&-]{1,34}\s*:\s*\S?")
+
+# Registration written as a TABLE ROW: label cell (maybe wrapped: "Medical Council Registration" / "Number")
+# and a value cell to its right ("MP 29443"), no colon anywhere.
+REG_ROW_LABEL_RE = re.compile(
+    r"(?i)^\s*(?:(?:state\s+)?medical\s+council(?:\s+registration)?|medical\s+registration|registration|"
+    r"reg(?:d|n)?\.?|nmc|mci|licen[cs]e)(?:\s+(?:no\.?|number|num|id|uid))?\s*[:\-–—]?\s*$"
+)
+REG_WRAP_TAIL_RE = re.compile(r"(?i)^\s*(?:no\.?|number|num|id|uid)\s*[:\-–—]?\s*$")
+REG_HEADING_VALUE_RE = re.compile(r"(?i)^(?:&|and\b|(?:details?|information|particulars|data)\b)")
 
 # label at the end of a line, value on the next line
 REG_LABEL_ONLY_RE = re.compile(r"(?i)\b(?:Regd?|Regn|Registration|Reg)\.?\s*(?:No\.?|Number|Num|#)\s*[:\-–—.]?\s*$")
@@ -742,6 +754,8 @@ def _name_candidates(doc: fitz.Document, max_pages=2):
             for line in line_items(page, tp):
                 if line["rect"].y0 > H * (0.35 if pno == 0 else 0.12):
                     continue
+                if line["text"].rstrip().endswith(":"):
+                    continue
                 text = clean_name_text(line["text"])
                 if looks_like_name(text):
                     cands.append({"text": text, "page": pno, "rect": line["rect"],
@@ -773,8 +787,8 @@ def _name_candidates(doc: fitz.Document, max_pages=2):
                 spans = line.get("spans", [])
                 text = " ".join(sp.get("text", "") for sp in spans).strip()
                 bbox = fitz.Rect(line.get("bbox", (0, 0, 0, 0)))
-                if not text or bbox.y0 > H * (0.35 if pno == 0 else 0.12):
-                    continue
+                if not text or bbox.y0 > H * (0.35 if pno == 0 else 0.12) or text.rstrip().endswith(":"):
+                    continue                       # headings such as "Clinical Procedures:" are never names
                 centre = fitz.Point((bbox.x0 + bbox.x1) / 2, (bbox.y0 + bbox.y1) / 2)
                 if any(r_["rect"].contains(centre) for r_ in ls_rows):
                     continue                       # re-added below from the re-joined words
@@ -979,29 +993,51 @@ def name_rects_in_line(page: fitz.Page, line: dict, candidate_name: str, fuzzy: 
     return out
 
 
+def _labeled_name(doc: fitz.Document):
+    for pno, page in enumerate(doc):
+        textpage = get_ocr_textpage(page)
+        found = find_labeled_value(line_items(page, textpage), NAME_LABEL_RE)
+        if not found:
+            continue
+        value = clean_name_text(found[0])
+        n = len(clean_words(value))
+        if any(ch.isdigit() for ch in value) or BAD_NAME_RE.search(value):
+            continue
+        if 2 <= n <= 6 or (n == 1 and re.fullmatch(r"[A-Za-z][A-Za-z.'’-]{2,24}", value)):
+            return value, pno, found[1]
+    return None
+
+
 def detect_name(doc: fitz.Document, filename: str = "") -> tuple[str, int | None, fitz.Rect | None]:
     """Layered name detection that works for text PDFs, scans and mixed PDFs.
 
-    1. Most prominent name-like line in the page header (font size / OCR height,
+    1. Most prominent name-like line in the first page header (font size / OCR height,
        cross-checked against file name and email address).
-    2. Explicit "Name:" label anywhere (two-column tables included).
-    3. A line with a title (Dr./Mr./...) near the top.
-    4. Any name-like line (top 35%) that agrees with the file name.
+    2. Explicit "Name:" / "Full Name:" label - authoritative when the header gives no name,
+       or a name that shares nothing with the label.
+    3. Name-like line at the very top of a later page (repeated running header).
+    4. A line with a title (Dr./Mr./...) near the top.
+    5. Any name-like line (top 35%) that agrees with the file name.
     Returns ("", None, None) when nothing reliable is found; the caller then
     asks the user to type the name instead of failing silently.
     """
     cands = _rank_candidates(_name_candidates(doc), doc, filename)
+    first_page = [c for c in cands if c["page"] == 0]
+    labeled = _labeled_name(doc)
+
+    def tokens(t):
+        return {re.sub(r"[^a-z]", "", w.lower()) for w in t.split()} - {"", "dr", "mr", "mrs", "ms", "prof"}
+
+    if first_page:
+        best = first_page[0]
+        if labeled and not (tokens(best["text"]) & tokens(labeled[0])):
+            return labeled                                   # the explicit label disagrees with a weak header guess
+        return best["text"], best["page"], best["rect"]
+    if labeled:
+        return labeled
     if cands:
         best = cands[0]
         return best["text"], best["page"], best["rect"]
-
-    for pno, page in enumerate(doc):
-        textpage = get_ocr_textpage(page)
-        found = find_labeled_value(line_items(page, textpage), NAME_LABEL_RE)
-        if found:
-            value = clean_name_text(found[0])
-            if 2 <= len(clean_words(value)) <= 6 and not any(ch.isdigit() for ch in value):
-                return value, pno, found[1]
 
     for pno, page in enumerate(doc):
         textpage = get_ocr_textpage(page)
@@ -1183,6 +1219,40 @@ def family_rects(page: fitz.Page, lines: list[dict]) -> list[fitz.Rect]:
     # "Dr. X S/o Y", "D/o Dr. Y" written inline anywhere
     for r in rects_for_regex_lines(page, RELATION_INLINE_RE, None):
         out.append(r)
+    return out
+
+
+def registration_row_rects(page: fitz.Page, lines: list[dict]) -> list[fitz.Rect]:
+    """Remove a whole registration table row: label cell(s) + the value cell(s) to the right.
+
+    "Medical Council Registration" / "Number" | "MP 29443"
+    "State Medical Council"                    | "Madhya Pradesh Medical Council"
+    """
+    out: list[fitz.Rect] = []
+    for idx, line in enumerate(lines):
+        if not REG_ROW_LABEL_RE.match(line["text"]):
+            continue
+        group = [line]
+        for nxt in lines[idx + 1: idx + 4]:                       # wrapped tail ("Number") right below the label
+            last = group[-1]
+            if REG_WRAP_TAIL_RE.match(nxt["text"]) and 0 <= nxt["rect"].y0 - last["rect"].y1 < 10 \
+                    and abs(nxt["rect"].x0 - line["rect"].x0) < 12:
+                group.append(nxt)
+        y0 = min(g["rect"].y0 for g in group) - 2
+        y1 = max(g["rect"].y1 for g in group) + 2
+        x1 = max(g["rect"].x1 for g in group)
+        gids = {id(g) for g in group}
+        values = [l for l in lines
+                  if id(l) not in gids and l["rect"].x0 >= x1 - 2
+                  and y0 <= (l["rect"].y0 + l["rect"].y1) / 2 <= y1]
+        if not values:                                            # value on the next line instead
+            below = [l for l in lines if id(l) not in gids and 0 <= l["rect"].y0 - group[-1]["rect"].y1 < 14
+                     and abs(l["rect"].x0 - line["rect"].x0) < 12]
+            for l in below[:1]:
+                if REG_VALUE_ONLY_RE.match(l["text"]) or re.search(r"(?i)\bcouncil\b", l["text"]):
+                    values = [l]
+        for ln in group + values:
+            out.append(padded_rect(page, ln["rect"], 3, 0.5))
     return out
 
 
@@ -1444,8 +1514,11 @@ def redact_sensitive_content(
 
         # 5) Medical/professional/state registration: all occurrences/pages.
         for line in lines:
-            if REG_LABEL_RE.match(line["text"]):
+            m_reg = REG_LABEL_RE.match(line["text"])
+            if m_reg and not REG_HEADING_VALUE_RE.match((m_reg.group(1) or "").strip()):    # not "REGISTRATION & PERSONAL DETAILS"
                 rects.append(("registration", padded_rect(page, line["rect"], 3, 2)))
+        for r in registration_row_rects(page, lines):
+            rects.append(("registration", r))
         for r in rects_for_regex_lines(page, REG_INLINE_RE, textpage):
             rects.append(("registration", r))
         # Council / registration / government-ID formats (wording-independent).
@@ -1711,6 +1784,26 @@ def _save(doc: fitz.Document) -> bytes:
     return out.getvalue()
 
 
+def _adopt_title_from_document(doc: fitz.Document, name: str) -> str:
+    """"Full Name : Bhawana" carries no title, but the signature says "Dr. Bhawana": use the title,
+    so doctors always get the same "DR. ..." code format."""
+    if not name or parse_title_and_name(name)[0]:
+        return name
+    toks = [re.escape(t) for t in clean_words(name)]
+    if not toks:
+        return name
+    pat = re.compile(r"(?i)\b(dr|prof)\.?\s+" + r"\s+".join(toks) + r"\b")
+    for page in doc:
+        try:
+            text = _page_text(page)
+        except DetectionError:
+            continue
+        m = pat.search(text)
+        if m:
+            return ("Prof. " if m.group(1).lower() == "prof" else "Dr. ") + name
+    return name
+
+
 def process_pdf(
     data: bytes,
     original_filename: str = "input.pdf",
@@ -1761,6 +1854,7 @@ def process_pdf(
                 msg = "We could not detect the candidate mobile number automatically. Please enter it below."
             raise DetectionError("DETAILS_NOT_DETECTED", msg, missing=missing, hints=hints)
 
+        original_name = _adopt_title_from_document(doc, original_name)
         cv_code = generate_cv_code(original_name, original_phone)
         logger.info("Name detected: %s | Mobile detected | CV Code: %s | pages=%s", bool(original_name), cv_code, doc.page_count)
 
