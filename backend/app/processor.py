@@ -927,3 +927,593 @@ def _same_row_value(lines: list[dict], label_rect: fitz.Rect):
         return None
     candidates.sort(key=lambda l: l["rect"].x0)
     return candidates[0]
+
+
+# =====================================================================================
+# Detection helpers
+# =====================================================================================
+TITLE_WORDS = {"dr", "mr", "mrs", "ms", "prof"}
+SEP_SPLIT_RE = re.compile(r"\s*[|•·●▪]\s*")
+
+
+def _norm_tok(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def _trim_sep(value: str) -> str:
+    return SEP_SPLIT_RE.split(value, 1)[0].strip()
+
+
+def _iter_pages(doc: fitz.Document, limit: int | None = None):
+    for pno, page in enumerate(doc):
+        if limit is not None and pno >= limit:
+            break
+        tp = get_ocr_textpage(page)
+        yield pno, page, tp, line_items(page, tp)
+
+
+def _value_for_label(lines: list[dict], i: int, inline: str) -> str:
+    """Value of a label line: inline text, else the cell to its right, else the next line."""
+    inline = (inline or "").strip()
+    if inline:
+        return inline
+    label = lines[i]["rect"]
+    right = _same_row_value(lines, label)
+    if right is not None:
+        return right["text"].strip()
+    for nxt in lines[i + 1:i + 3]:
+        gap = nxt["rect"].y0 - label.y1
+        if 0 <= gap <= 1.2 * max(label.height, 8) and abs(nxt["rect"].x0 - label.x0) <= 40:
+            return nxt["text"].strip()
+    return ""
+
+
+def _accept_labeled_name(value: str) -> str:
+    v = clean_name_text(_trim_sep(value))
+    if not v:
+        return ""
+    if looks_like_name(v) or looks_like_single_name(v):
+        return v
+    words = v.split()
+    if (1 <= len(words) <= 6 and all(re.fullmatch(r"[A-Za-z][A-Za-z.'’-]*", w) for w in words)
+            and not BAD_NAME_RE.search(v) and len(re.sub(r"[^A-Za-z]", "", v)) >= 3):
+        return " ".join(w.capitalize() if w.islower() else w for w in words)
+    return ""
+
+
+def _name_from_label(doc: fitz.Document) -> str:
+    for _, _, _, lines in _iter_pages(doc, 3):
+        for i, ln in enumerate(lines):
+            m = NAME_LABEL_RE.match(ln["text"])
+            if not m:
+                continue
+            name = _accept_labeled_name(_value_for_label(lines, i, m.group(1)))
+            if name:
+                return name
+    return ""
+
+
+def _first_phone(text: str) -> str:
+    for m in PHONE_RE.finditer(text):
+        if _match_in_id_token(text, m):
+            continue
+        n = normalize_phone(m.group(0))
+        if n:
+            return n
+    return ""
+
+
+def detect_phone(doc: fitz.Document) -> str:
+    labeled, other = [], []
+    ocr_pages = []
+    for pno, page, tp, lines in _iter_pages(doc, MAX_PAGES):
+        if tp is not None:
+            ocr_pages.append((page, tp))
+        for i, ln in enumerate(lines):
+            t = ln["text"]
+            m = PHONE_LABEL_RE.match(t)
+            if m:
+                p = _first_phone(_value_for_label(lines, i, m.group(1)))
+                if p:
+                    labeled.append(p)
+                    continue
+            p = _first_phone(t)
+            if p:
+                other.append(p)
+        if labeled:
+            break
+    if labeled or other:
+        return (labeled or other)[0]
+    for page, tp in ocr_pages:           # OCR often splits digits into several words
+        for text, _ in visual_row_matches(page, PHONE_RE, tp):
+            p = normalize_phone(text)
+            if p:
+                return p
+    return ""
+
+
+def detect_name(doc: fitz.Document, filename: str):
+    """Returns (name, header_candidates_matching_name)."""
+    cands = _rank_candidates(_name_candidates(doc), doc, filename)
+    name = _name_from_label(doc)
+    if not name and cands:
+        name = cands[0]["text"]
+    return name, cands
+
+
+def _name_guess_from_filename(filename: str) -> str:
+    return " ".join(t.capitalize() for t in filename_name_hints(filename)[:4])
+
+
+def _name_variants(name: str) -> list[list[str]]:
+    _, body = parse_title_and_name(clean_name_text(name))
+    toks = [t for t in (_norm_tok(w) for w in clean_words(body)) if t]
+    variants = []
+    if toks:
+        variants.append(toks)
+    if len(toks) >= 3 and len(toks[0]) >= 3 and len(toks[-1]) >= 3:
+        variants.append([toks[0], toks[-1]])
+        variants.append([toks[-1], toks[0]])
+    return variants
+
+
+def _tok_eq(a: str, b: str, fuzzy: bool) -> bool:
+    if a == b:
+        return True
+    if fuzzy and len(a) >= 4 and len(b) >= 4:
+        return difflib.SequenceMatcher(None, a, b).ratio() >= 0.82
+    return False
+
+
+def _line_rects(page: fitz.Page, sel: list) -> list[fitz.Rect]:
+    groups: dict = {}
+    for w in sel:
+        groups.setdefault((w[5], w[6]), []).append(w)
+    out = []
+    for g in groups.values():
+        out.append(padded_rect(page, fitz.Rect(min(w[0] for w in g), min(w[1] for w in g),
+                                               max(w[2] for w in g), max(w[3] for w in g))))
+    return out
+
+
+def _find_name_rects(page: fitz.Page, words: list, variants: list[list[str]], fuzzy: bool) -> list[fitz.Rect]:
+    items = [(w, _norm_tok(w[4])) for w in words]
+    items = [(w, t) for w, t in items if t]
+    out: list[fitz.Rect] = []
+    for toks in variants:
+        n = len(toks)
+        i = 0
+        while i <= len(items) - n:
+            if all(_tok_eq(items[i + k][1], toks[k], fuzzy) for k in range(n)):
+                sel = [items[i + k][0] for k in range(n)]
+                if i > 0 and items[i - 1][1] in TITLE_WORDS:
+                    sel.insert(0, items[i - 1][0])
+                out.extend(_line_rects(page, sel))
+                i += n
+            else:
+                i += 1
+    return out
+
+
+# =====================================================================================
+# Redaction
+# =====================================================================================
+def _span_rect(page: fitz.Page, line: dict, a: int, b: int):
+    """Rectangle of the words of `line` that overlap the character span [a, b)."""
+    cursor, sel = 0, []
+    for w in line["words"]:
+        ws, we = cursor, cursor + len(w[4])
+        if we > a and ws < b:
+            sel.append(w)
+        cursor = we + 1
+    if not sel:
+        return None
+    return padded_rect(page, fitz.Rect(min(w[0] for w in sel), min(w[1] for w in sel),
+                                       max(w[2] for w in sel), max(w[3] for w in sel)))
+
+
+def _regex_rects(page: fitz.Page, lines: list[dict], pattern: re.Pattern, accept=None) -> list[fitz.Rect]:
+    out = []
+    for line in lines:
+        text = line["text"]
+        for m in pattern.finditer(text):
+            if accept is not None and not accept(m, text):
+                continue
+            r = _span_rect(page, line, m.start(), m.end())
+            if r is not None:
+                out.append(r)
+    return out
+
+
+def _is_label_line(text: str) -> bool:
+    return bool(_ANY_LABEL_RE.match(text) or NAME_LABEL_RE.match(text) or PHONE_LABEL_RE.match(text)
+                or EMAIL_LABEL_RE.match(text) or DOB_LABEL_RE.match(text))
+
+
+def _is_heading(text: str) -> bool:
+    t = text.strip()
+    return bool(t) and t.upper() == t and len(t.split()) <= 4 and not any(c.isdigit() for c in t) and "," not in t
+
+
+def _continuation(page: fitz.Page, lines: list[dict], i: int, maxn: int = 3) -> list[fitz.Rect]:
+    """Wrapped lines of a multi-line address block directly under line i."""
+    out, prev = [], lines[i]["rect"]
+    for nxt in lines[i + 1:i + 1 + maxn + 6]:
+        r = nxt["rect"]
+        if r.y0 < prev.y1 - 1:                       # other column / same row
+            continue
+        gap = r.y0 - prev.y1
+        if gap > 0.6 * max(prev.height, 8) or abs(r.x0 - lines[i]["rect"].x0) > 60:
+            break
+        t = nxt["text"]
+        if _is_label_line(t) or _is_heading(t) or EMAIL_RE.search(t) or _first_phone(t):
+            break
+        out.append(padded_rect(page, r))
+        prev = r
+        if len(out) >= maxn:
+            break
+    return out
+
+
+def _label_rects(page: fitz.Page, lines: list[dict], keep_label=True) -> dict[str, list[fitz.Rect]]:
+    """Rectangles for label/value pairs (inline, table-cell and wrapped-block forms)."""
+    out: dict[str, list[fitz.Rect]] = {"address": [], "dob": [], "family": [], "reg": []}
+
+    def has_sep(text: str, m: re.Match) -> bool:
+        return bool(re.search(r"[:\-–—]\s*$", text[:m.start(1)].rstrip() + " ")) or not m.group(1).strip()
+
+    for i, ln in enumerate(lines):
+        t = ln["text"]
+        # --- address / place / location ---------------------------------------------------
+        for rx, cont in ((ADDRESS_LABEL_RE, True), (PLACE_LABEL_RE, False), (LOCATION_LABEL_RE, False)):
+            m = rx.match(t)
+            if not m or not has_sep(t, m):
+                continue
+            inline = _trim_sep(m.group(1))
+            if inline:
+                r = _span_rect(page, ln, m.start(1), m.start(1) + len(inline))
+                if r:
+                    out["address"].append(r)
+                if cont:
+                    out["address"].extend(_continuation(page, lines, i))
+            else:
+                right = _same_row_value(lines, ln["rect"])
+                if right is not None and not _is_label_line(right["text"]):
+                    out["address"].append(padded_rect(page, right["rect"]))
+                elif cont:
+                    out["address"].extend(_continuation(page, lines, i))
+            break
+        # --- date of birth ----------------------------------------------------------------
+        m = DOB_LABEL_RE.match(t)
+        if m:
+            inline = _trim_sep(m.group(1))
+            if inline and re.search(r"\d", inline):
+                r = _span_rect(page, ln, m.start(1), m.start(1) + len(inline))
+                if r:
+                    out["dob"].append(r)
+            elif not inline:
+                right = _same_row_value(lines, ln["rect"])
+                if right is not None and re.search(r"\d", right["text"]):
+                    out["dob"].append(padded_rect(page, right["rect"]))
+        # --- family -----------------------------------------------------------------------
+        m = FAMILY_LABEL_RE.match(t) or MARITAL_LABEL_RE.match(t)
+        if m and t[m.end():].strip():
+            r = _span_rect(page, ln, m.end(), len(t))
+            if r:
+                out["family"].append(r)
+        elif SPOUSE_WORD_RE.match(t.strip()):
+            right = _same_row_value(lines, ln["rect"])
+            if right is not None:
+                out["family"].append(padded_rect(page, right["rect"]))
+        # --- registration -----------------------------------------------------------------
+        m = REG_LABEL_RE.match(t)
+        if m and m.group(1).strip() and re.search(r"\d", m.group(1)) and has_sep(t, m):
+            r = _span_rect(page, ln, m.start(1), len(t))
+            if r:
+                out["reg"].append(r)
+        elif REG_ROW_LABEL_RE.match(t):
+            right = _same_row_value(lines, ln["rect"])
+            if right is not None and not REG_HEADING_VALUE_RE.match(right["text"].strip()) \
+                    and re.search(r"\d", right["text"]):
+                out["reg"].append(padded_rect(page, right["rect"]))
+        elif REG_LABEL_ONLY_RE.search(t) and i + 1 < len(lines):
+            nxt = lines[i + 1]
+            if REG_VALUE_ONLY_RE.match(nxt["text"]):
+                out["reg"].append(padded_rect(page, nxt["rect"]))
+    return out
+
+
+def _reg_accept(m: re.Match, text: str) -> bool:
+    return bool(re.search(r"\d", m.group(0)))
+
+
+def _collect_page(page: fitz.Page, tp, ctx: dict, pno: int) -> dict[str, list[fitz.Rect]]:
+    lines = line_items(page, tp)
+    words = page_words(page, tp)
+    R: dict[str, list[fitz.Rect]] = {k: [] for k in
+                                      ("name", "phone", "email", "address", "dob", "family", "reg", "links", "photo", "sig")}
+    fuzzy = tp is not None
+
+    # name
+    R["name"].extend(_find_name_rects(page, words, ctx["variants"], fuzzy))
+    for c in ctx["header_rects"].get(pno, []):
+        R["name"].append(padded_rect(page, c))
+
+    # phone numbers (every valid number, not only the candidate's)
+    def phone_ok(m, text):
+        return not _match_in_id_token(text, m) and bool(normalize_phone(m.group(0)))
+    R["phone"].extend(_regex_rects(page, lines, PHONE_RE, phone_ok))
+    if tp is not None:
+        for text, r in visual_row_matches(page, PHONE_RE, tp):
+            if normalize_phone(text):
+                R["phone"].append(r)
+
+    # e-mail
+    R["email"].extend(_regex_rects(page, lines, EMAIL_RE))
+    if tp is not None:
+        R["email"].extend(rects_for_visual_rows_compact(page, EMAIL_RE, tp))
+
+    # labelled address / DOB / family / registration
+    lab = _label_rects(page, lines)
+    for k in ("address", "dob", "family", "reg"):
+        R[k].extend(lab[k])
+    R["dob"].extend(_regex_rects(page, lines, DOB_RE))
+    R["family"].extend(_regex_rects(page, lines, RELATION_INLINE_RE))
+    R["reg"].extend(_regex_rects(page, lines, REG_INLINE_RE, _reg_accept))
+    for rx in REG_EXTRA_RES:
+        R["reg"].extend(_regex_rects(page, lines, rx))
+
+    # unlabeled header location (first page only) and address-like fragments in the header block
+    if pno == 0:
+        R["address"].extend(contact_location_rects(page, lines))
+        top = [l for l in lines if l["rect"].y0 <= page.rect.height * 0.30]
+        R["address"].extend(_regex_rects(page, top, ADDRESS_HEURISTIC_RE))
+
+    # social links as text + link annotations
+    R["links"].extend(_regex_rects(page, lines, SOCIAL_RE))
+    try:
+        for link in page.get_links():
+            uri = (link.get("uri") or "")
+            if link.get("kind") == fitz.LINK_URI and re.match(r"(?i)^(mailto:|tel:)", uri) or SOCIAL_RE.search(uri):
+                R["links"].append(padded_rect(page, fitz.Rect(link["from"])))
+                page.delete_link(link)
+    except Exception as exc:
+        logger.warning("Link scan failed on page %s: %s", pno + 1, exc)
+
+    # signatures + photo
+    try:
+        ink, typed = signature.detect_signature_rects(page, lines, [fitz.Rect(w[:4]) for w in words])
+        R["sig"].extend(ink)
+        R["sig"].extend(padded_rect(page, r) for r in typed)
+    except Exception as exc:
+        logger.warning("Signature step failed on page %s: %s", pno + 1, exc)
+    try:
+        R["photo"].extend(photo.detect_photo_rects(page))
+    except Exception as exc:
+        logger.warning("Photo step failed on page %s: %s", pno + 1, exc)
+    if pno == 0 and not R["photo"]:
+        # Conservative fallback: a portrait-shaped embedded picture in the top part of the first page.
+        try:
+            area = max(page.rect.get_area(), 1)
+            for er in photo._embedded_image_rects(page):
+                ratio = er.width / max(er.height, 1)
+                if (er.y0 <= page.rect.height * 0.35 and 0.008 <= er.get_area() / area <= 0.15
+                        and 0.55 <= ratio <= 1.05):
+                    R["photo"].append(er)
+        except Exception as exc:
+            logger.warning("Embedded photo fallback failed: %s", exc)
+    return R
+
+
+def _apply_redactions(page: fitz.Page, rects: list[fitz.Rect]):
+    rects = [r & page.rect for r in rects]
+    rects = [r for r in rects if not r.is_empty and r.width > 0.5 and r.height > 0.5]
+    if not rects:
+        return
+    for r in rects:
+        page.add_redact_annot(r, fill=(1, 1, 1))
+    try:
+        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
+    except (TypeError, AttributeError):
+        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS)
+
+
+def _redact_pass(doc: fitz.Document, ctx: dict) -> dict:
+    counts = {"name_removed": 0, "phone_removed": 0, "email_removed": 0, "address_removed": 0,
+              "dob_removed": 0, "family_removed": 0, "registration_removed": 0, "links_removed": 0,
+              "photos_removed": 0, "signatures_removed": 0}
+    keymap = {"name": "name_removed", "phone": "phone_removed", "email": "email_removed",
+              "address": "address_removed", "dob": "dob_removed", "family": "family_removed",
+              "reg": "registration_removed", "links": "links_removed", "photo": "photos_removed",
+              "sig": "signatures_removed"}
+    clear_ocr_cache(doc)
+    collected = []
+    for pno, page in enumerate(doc):
+        tp = get_ocr_textpage(page)
+        collected.append((page, _collect_page(page, tp, ctx, pno)))
+    for page, R in collected:
+        allr = []
+        for k, rects in R.items():
+            counts[keymap[k]] += len(rects)
+            allr.extend(rects)
+        _apply_redactions(page, allr)
+    clear_ocr_cache(doc)
+    return counts
+
+
+def _strip_hidden_data(doc: fitz.Document):
+    try:
+        doc.set_metadata({k: "" for k in ("author", "title", "subject", "keywords", "creator", "producer",
+                                          "creationDate", "modDate", "trapped", "format")})
+    except Exception:
+        pass
+    for fn in ("del_xml_metadata",):
+        try:
+            getattr(doc, fn)()
+        except Exception:
+            pass
+    try:
+        doc.set_toc([])
+    except Exception:
+        pass
+    try:
+        for name in list(doc.embfile_names()):
+            doc.embfile_del(name)
+    except Exception:
+        pass
+    for page in doc:
+        try:
+            for w in list(page.widgets() or []):
+                page.delete_widget(w)
+        except Exception:
+            pass
+        try:
+            for a in list(page.annots() or []):
+                page.delete_annot(a)
+        except Exception:
+            pass
+        try:
+            for l in page.get_links():
+                page.delete_link(l)
+        except Exception:
+            pass
+
+
+def _verify(pdf_bytes: bytes, ctx: dict) -> list[str]:
+    issues: list[str] = []
+    d = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        for page in d:
+            tp = get_ocr_textpage(page)
+            lines = line_items(page, tp)
+            text = " ".join(l["text"] for l in lines)
+            words = page_words(page, tp)
+            if _find_name_rects(page, words, ctx["variants"][:1], tp is not None):
+                issues.append("name")
+            digits = re.sub(r"\D", "", text)
+            rows = [t for t, _ in visual_row_matches(page, PHONE_RE, tp)] if tp is not None else []
+            if any(p in digits for p in ctx["phones"]) or any(normalize_phone(t) in ctx["phones"] for t in rows):
+                issues.append("mobile number")
+            if EMAIL_RE.search(text.replace(" @ ", "@")):
+                issues.append("email")
+    finally:
+        d.close()
+    return sorted(set(issues))
+
+
+# =====================================================================================
+# Stamping
+# =====================================================================================
+def _stamp(doc: fitz.Document, cv_code: str, wm_text: str):
+    for page in doc:
+        W, H = page.rect.width, page.rect.height
+        scale = max(0.6, min(2.0, min(W, H) / 595.0))
+        # diagonal watermark
+        fs = 26 * scale
+        length = fitz.get_text_length(wm_text, fontname="helv", fontsize=fs)
+        c = fitz.Point(W / 2, H / 2)
+        origin = fitz.Point(c.x - length / 2, c.y + fs / 3)
+        kw = dict(fontsize=fs, fontname="helv", color=(0.45, 0.45, 0.45), overlay=True,
+                  morph=(c, fitz.Matrix(45)))
+        try:
+            page.insert_text(origin, wm_text, fill_opacity=0.55, **kw)
+        except TypeError:
+            page.insert_text(origin, wm_text, **kw)
+        # CV code: header (always) and footer (when the bottom margin is free)
+        label = f"CV Code: {cv_code}"
+        small = 9 * scale
+        page.insert_text((28 * scale, 14 * scale), label, fontsize=small, fontname="hebo", color=(0.1, 0.1, 0.1))
+        words = page.get_text("words")
+        footer_y = H - 12 * scale
+        if not any(w[3] > H - 26 * scale for w in words):
+            page.insert_text((28 * scale, footer_y), label, fontsize=small, fontname="hebo", color=(0.1, 0.1, 0.1))
+
+
+# =====================================================================================
+# Public entry point
+# =====================================================================================
+def process_pdf(pdf_bytes: bytes, original_filename: str = "cv.pdf", name_override: str = "",
+                phone_override: str = "", watermark: str | None = None) -> ProcessResult:
+    wm = resolve_watermark(watermark)
+    if not pdf_bytes or not pdf_bytes[:1024].lstrip(b"\x00 \t\r\n").startswith(b"%PDF"):
+        raise DetectionError("NOT_A_PDF", "This file is not a valid PDF.")
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    except Exception:
+        raise DetectionError("NOT_A_PDF", "This file is not a valid PDF.")
+    try:
+        if doc.needs_pass and not doc.authenticate(""):
+            raise DetectionError("PASSWORD_PROTECTED", "This PDF is password protected. Please remove the password and retry.")
+        if doc.page_count == 0:
+            raise DetectionError("NOT_A_PDF", "This PDF has no pages.")
+        if doc.page_count > MAX_PAGES:
+            raise DetectionError("TOO_MANY_PAGES", f"This CV has more than {MAX_PAGES} pages.")
+
+        # ---- detect (before any redaction) -------------------------------------------------
+        name_override = (name_override or "").strip()
+        phone_override = (phone_override or "").strip()
+        cands: list = []
+        name = clean_name_text(name_override) if name_override else ""
+        if name_override and not name:
+            name = name_override
+        if not name:
+            name, cands = detect_name(doc, original_filename)
+        elif cands == []:
+            cands = _rank_candidates(_name_candidates(doc), doc, original_filename)
+        phone = normalize_phone(phone_override) if phone_override else detect_phone(doc)
+
+        missing, hints = [], {}
+        if not name:
+            missing.append("name")
+            guess = _name_guess_from_filename(original_filename)
+            if guess:
+                hints["name_guess"] = guess
+        if not phone:
+            missing.append("mobile")
+            if phone_override:
+                hints["phone_guess"] = phone_override
+        if missing:
+            raise DetectionError(
+                "DETAILS_NOT_DETECTED",
+                "We could not read the candidate's " + " and ".join(
+                    "mobile number" if m == "mobile" else m for m in missing) + " automatically. Please type it below.",
+                missing=missing, hints=hints)
+
+        cv_code = generate_cv_code(name, phone)
+
+        # ---- redact -------------------------------------------------------------------------
+        variants = _name_variants(name)
+        header_rects: dict[int, list[fitz.Rect]] = {}
+        for c in cands:
+            ctoks = [_norm_tok(w) for w in clean_words(c["text"])]
+            if variants and all(any(_tok_eq(t, v, False) for t in ctoks) for v in variants[0]):
+                header_rects.setdefault(c["page"], []).append(fitz.Rect(c["rect"]))
+        ctx = {"variants": variants, "header_rects": header_rects, "phones": {phone}}
+        scanned = [i + 1 for i, p in enumerate(doc) if page_needs_ocr(p)]
+
+        counts: dict = {}
+        issues: list[str] = []
+        for attempt in range(2):
+            c_ = _redact_pass(doc, ctx)
+            for k, v in c_.items():
+                counts[k] = counts.get(k, 0) + v
+            issues = _verify(doc.tobytes(), ctx)
+            if not issues:
+                break
+            logger.info("Post-check found %s; running another pass", issues)
+
+        # ---- finish -------------------------------------------------------------------------
+        _strip_hidden_data(doc)
+        _stamp(doc, cv_code, wm["text"])
+        out = doc.tobytes(garbage=4, deflate=True, encryption=fitz.PDF_ENCRYPT_NONE)
+        filename = f"{re.sub(r'[^A-Za-z0-9]+', '_', cv_code).strip('_')}_{wm['suffix']}.pdf"
+        report = {**counts, "pages": doc.page_count, "scanned_pages": scanned,
+                  "verified": not issues, "issues": issues, "watermark": wm["key"]}
+        logger.info("Processed %s: code=%s pages=%s verified=%s", original_filename, cv_code, doc.page_count, not issues)
+        return ProcessResult(pdf_bytes=out, cv_code=cv_code, filename=filename,
+                             logs={"source_file": original_filename}, report=report)
+    finally:
+        try:
+            doc.close()
+        except Exception:
+            pass
