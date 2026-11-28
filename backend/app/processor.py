@@ -922,4 +922,8 @@ def _same_row_value(lines: list[dict], label_rect: fitz.Rect):
             continue
         if r.x0 > label_rect.x1 + page_width_guard(label_rect):
             continue
-        candidates.append(line
+        candidates.append(line)
+    if not candidates:
+        return None
+    candidates.sort(key=lambda l: l["rect"].x0)
+    return candidates[0]
