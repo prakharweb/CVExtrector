@@ -97,7 +97,7 @@ REG_INLINE_RE = re.compile(
 )
 
 # --- Professional / government IDs: any wording, any line, all pages ------------------
-_ID = r"(?:[A-Z]{1,6}[\s\-/.]*)?\d{3,}(?:[/\-]\d+)*[A-Z]?"
+_ID = r"(?:[A-Z]{1,6}[\s\-/.]*){0,2}\d{3,}(?:[/\-]\d+)*[A-Z]?"
 _REGWORD = r"(?:Regd?|Regn|Registration|Registered|Reg)"
 # A registration id: letter-prefixed ("HN 26086", "MP-49000"), 5+ digits ("85778", "2022063752") or
 # slash-separated ("MH/2012/045678"). A bare 3-4 digit number is usually a year, so it is NOT accepted here.
@@ -1076,20 +1076,43 @@ def _line_rects(page: fitz.Page, sel: list) -> list[fitz.Rect]:
     return out
 
 
+def _match_name_at(items: list, i: int, toks: list[str], fuzzy: bool):
+    """End index of a match of `toks` starting at items[i], or None. Single-letter initials
+    ("Miten R. Delvadiya") may sit between name parts; "Dr.Miten" (glued title) is accepted."""
+    j = i
+    for k, t in enumerate(toks):
+        if k > 0:
+            skipped = 0
+            while (j < len(items) and skipped < 2 and len(items[j][1]) == 1
+                   and not _tok_eq(items[j][1], t, fuzzy)):
+                j += 1
+                skipped += 1
+        if j >= len(items):
+            return None
+        tok = items[j][1]
+        ok = _tok_eq(tok, t, fuzzy)
+        if not ok and k == 0:
+            ok = any(tok == ttl + t for ttl in TITLE_WORDS)
+        if not ok:
+            return None
+        j += 1
+    return j
+
+
 def _find_name_rects(page: fitz.Page, words: list, variants: list[list[str]], fuzzy: bool) -> list[fitz.Rect]:
     items = [(w, _norm_tok(w[4])) for w in words]
     items = [(w, t) for w, t in items if t]
     out: list[fitz.Rect] = []
     for toks in variants:
-        n = len(toks)
         i = 0
-        while i <= len(items) - n:
-            if all(_tok_eq(items[i + k][1], toks[k], fuzzy) for k in range(n)):
-                sel = [items[i + k][0] for k in range(n)]
+        while i < len(items):
+            end = _match_name_at(items, i, toks, fuzzy)
+            if end is not None:
+                sel = [items[k][0] for k in range(i, end)]
                 if i > 0 and items[i - 1][1] in TITLE_WORDS:
                     sel.insert(0, items[i - 1][0])
                 out.extend(_line_rects(page, sel))
-                i += n
+                i = end
             else:
                 i += 1
     return out
@@ -1135,7 +1158,7 @@ def _is_heading(text: str) -> bool:
     return bool(t) and t.upper() == t and len(t.split()) <= 4 and not any(c.isdigit() for c in t) and "," not in t
 
 
-def _continuation(page: fitz.Page, lines: list[dict], i: int, maxn: int = 3) -> list[fitz.Rect]:
+def _continuation(page: fitz.Page, lines: list[dict], i: int, maxn: int = 6) -> list[fitz.Rect]:
     """Wrapped lines of a multi-line address block directly under line i."""
     out, prev = [], lines[i]["rect"]
     for nxt in lines[i + 1:i + 1 + maxn + 6]:
@@ -1207,7 +1230,7 @@ def _label_rects(page: fitz.Page, lines: list[dict], keep_label=True) -> dict[st
                 out["family"].append(padded_rect(page, right["rect"]))
         # --- registration -----------------------------------------------------------------
         m = REG_LABEL_RE.match(t)
-        if m and m.group(1).strip() and re.search(r"\d", m.group(1)) and has_sep(t, m):
+        if m and m.group(1).strip() and re.search(r"\d{4,}|\d{2,}[/-]\d+", m.group(1)):
             r = _span_rect(page, ln, m.start(1), len(t))
             if r:
                 out["reg"].append(r)
@@ -1221,6 +1244,9 @@ def _label_rects(page: fitz.Page, lines: list[dict], keep_label=True) -> dict[st
             if REG_VALUE_ONLY_RE.match(nxt["text"]):
                 out["reg"].append(padded_rect(page, nxt["rect"]))
     return out
+
+
+PINCODE_RE = re.compile(r"(?i)(?:\b[A-Za-z]{3,}\s*[-–,]?\s*|\bpin(?:\s*code)?\s*[:\-–]?\s*)(?<!\d)[1-9]\d{2}\s?\d{3}(?!\d)")
 
 
 def _reg_accept(m: re.Match, text: str) -> bool:
@@ -1268,6 +1294,7 @@ def _collect_page(page: fitz.Page, tp, ctx: dict, pno: int) -> dict[str, list[fi
         R["address"].extend(contact_location_rects(page, lines))
         top = [l for l in lines if l["rect"].y0 <= page.rect.height * 0.30]
         R["address"].extend(_regex_rects(page, top, ADDRESS_HEURISTIC_RE))
+        R["address"].extend(_regex_rects(page, top, PINCODE_RE))
 
     # social links as text + link annotations
     R["links"].extend(_regex_rects(page, lines, SOCIAL_RE))
@@ -1310,6 +1337,9 @@ def _apply_redactions(page: fitz.Page, rects: list[fitz.Rect]):
     rects = [r for r in rects if not r.is_empty and r.width > 0.5 and r.height > 0.5]
     if not rects:
         return
+    # Tightly spaced lines: a rect that bleeds into the neighbouring line would delete its glyphs too.
+    rects = [fitz.Rect(r.x0, r.y0 + min(1.5, r.height * 0.18), r.x1, r.y1 - min(1.5, r.height * 0.18))
+             if r.height < 40 else r for r in rects]
     for r in rects:
         page.add_redact_annot(r, fill=(1, 1, 1))
     try:
